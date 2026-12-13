@@ -1,0 +1,25 @@
+{
+  "name": "chatgpt-web",
+  "version": "0.1.0",
+  "description": "ChatGPT web session via a stealth Obscura headless browser (Playwright/Chrome fallback)",
+  "type": "module",
+  "bin": {
+    "chatgpt": "scripts/chatgpt.mjs"
+  },
+  "scripts": {
+    "start": "node scripts/chatgpt.mjs",
+    "check": "node --check scripts/chatgpt.mjs"
+  },
+  "keywords": [
+    "chatgpt",
+    "obscura",
+    "playwright",
+    "skill",
+    "mcp"
+  ],
+  "author": "David Matos Salvador",
+  "license": "MIT",
+  "dependencies": {
+    "playwright-core": "^1.66.0"
+  }
+}
