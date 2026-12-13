@@ -33,7 +33,19 @@ chatgpt ask --new "hola"                 # chat nuevo
 chatgpt image "gato astronauta" --out ./img
 chatgpt status
 chatgpt shot /tmp/chatgpt.png             # captura para depurar
+chatgpt batch spec.json --out-root ./out  # un solo chat, muchas imágenes
 ```
+
+`batch` lee un JSON así y guarda cada imagen con `name` dentro de `out-root`:
+
+```json
+{
+  "style": "texto de estilo opcional, se envía una vez",
+  "items": [{ "name": "ejercicios/sentadilla.png", "prompt": "Exercise: ..." }]
+}
+```
+
+Con `--conversation <url>` continúa un chat existente (y omite `style`).
 
 - `ask` imprime la respuesta en texto plano. Con `--json` devuelve `{ engine, conversation, text, images }`.
 - `image` guarda los PNG en `chatgpt-images/` (o `--out DIR`) e imprime las rutas.

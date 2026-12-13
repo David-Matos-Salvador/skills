@@ -187,26 +187,50 @@ async function composer(page) {
 }
 
 async function countAssistants(page) {
-  return page.evaluate(() => document.querySelectorAll('[data-message-author-role="assistant"]').length);
+  return page.evaluate(() => Math.max(
+    document.querySelectorAll('[data-message-author-role="assistant"]').length,
+    document.querySelectorAll('[data-chatgpt-assistant-response]').length,
+  ));
 }
 
 async function lastAssistant(page) {
   return page.evaluate(() => {
-    const turns = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
-    if (!turns.length) return null;
-    return turns[turns.length - 1].innerText;
+    const old = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+    if (old.length) return old[old.length - 1].innerText.trim();
+    const responses = [...document.querySelectorAll('[data-chatgpt-assistant-response]')];
+    if (responses.length) {
+      const turn = responses[responses.length - 1];
+      const content = turn.querySelector('.markdown, .prose, [class*="markdown"], [class*="prose"]') || turn;
+      let text = (content.innerText || '').trim();
+      text = text.replace(/^ChatGPT said:?\s*/i, '').trim();
+      text = text.replace(/\n*ChatGPT can make mistakes\.[\s\S]*$/i, '').trim();
+      return text;
+    }
+    const labels = [...document.querySelectorAll('[data-conversation-role="assistant"]')];
+    if (labels.length) {
+      let node = labels[labels.length - 1].parentElement;
+      for (let i = 0; node && i < 5; i++, node = node.parentElement) {
+        const text = (node.innerText || '').trim();
+        if (text.length > 4) return text.replace(/^ChatGPT said:?\s*/i, '').trim();
+      }
+    }
+    return null;
   });
 }
 
 async function isStreaming(page) {
   return page.evaluate(() => {
+    const turns = [...document.querySelectorAll('[data-talvt-turn-state]')];
+    if (turns.length) {
+      const state = turns[turns.length - 1].getAttribute('data-talvt-turn-state');
+      if (state && state !== 'complete') return true;
+    }
+    if (document.querySelector('.result-streaming')) return true;
     const visible = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-    const stop = [...document.querySelectorAll('button')].some((b) => {
+    return [...document.querySelectorAll('button')].some((b) => {
       const label = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('data-testid') || ''}`;
       return /stop/i.test(label) && !b.disabled && visible(b);
     });
-    const streaming = !!document.querySelector('.result-streaming, [data-message-author-role="assistant"] .result-streaming');
-    return stop || streaming;
   });
 }
 
@@ -244,9 +268,11 @@ async function waitForReply(page, beforeCount, timeout) {
 
 async function collectImages(page) {
   return page.evaluate(() => {
-    const turns = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
-    if (!turns.length) return [];
-    const turn = turns[turns.length - 1];
+    const turns = [...document.querySelectorAll('[data-content-search-turn-key]')];
+    const old = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+    const neu = [...document.querySelectorAll('[data-chatgpt-assistant-response]')];
+    const turn = turns.length ? turns[turns.length - 1] : (neu.length ? neu[neu.length - 1] : (old.length ? old[old.length - 1] : null));
+    if (!turn) return [];
     const seen = new Set();
     const out = [];
     for (const img of turn.querySelectorAll('img')) {
@@ -396,12 +422,24 @@ async function ask(engine, prompt, opts) {
   }
 }
 
+async function waitForImages(page, timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    const images = await collectImages(page);
+    if (images.length) return images;
+    await page.waitForTimeout(1200);
+  }
+  return [];
+}
+
 async function image(engine, prompt, opts) {
   if (!prompt) throw new Error('Falta el prompt');
+  const state = readState();
   const { page, close } = await connect(engine);
   try {
-    await gotoChat(page, CFG.base);
-    if (!(await isLoggedIn(page))) throw new Error('ChatGPT no esta logueado. Corre `chatgpt login` (o `chatgpt login --engine chrome`).');
+    const target = opts.new ? CFG.base : (state.conversationUrl || CFG.base);
+    await gotoChat(page, target);
+    if (!(await isLoggedIn(page))) throw new Error('ChatGPT no esta logueado. Corre `chatgpt login` (o `chatgpt login --manual`).');
     if (opts['images-mode']) {
       const nav = page.getByRole('link', { name: /^images$/i }).first();
       if (await nav.count().catch(() => 0)) await nav.click().catch(() => {});
@@ -409,21 +447,91 @@ async function image(engine, prompt, opts) {
     }
     await page.waitForTimeout(800);
     const before = await countAssistants(page);
-    const full = /image|imagen|dibuj|ilustr|genera/i.test(prompt) ? prompt : `Genera una imagen: ${prompt}`;
+    const full = opts.raw || /image|imagen|dibuj|ilustr|genera/i.test(prompt) ? prompt : `Genera una imagen: ${prompt}`;
     await sendPrompt(page, full);
-    const text = await waitForReply(page, before, Number(opts.timeout || 0) * 1000 || CFG.timeout);
-    const images = await collectImages(page);
+    await waitForNewAssistant(page, before, 60000);
+    let images = await waitForImages(page, Number(opts['image-wait'] || 0) * 1000 || 120000);
+    if (!images.length) {
+      const retryBefore = await countAssistants(page);
+      await sendPrompt(page, 'Generate this image now, following the style guide above.');
+      await waitForNewAssistant(page, retryBefore, 60000);
+      images = await waitForImages(page, Number(opts['image-wait'] || 0) * 1000 || 120000);
+    }
+    const text = (await lastAssistant(page)) || '';
     writeState({ conversationUrl: page.url() });
     if (!images.length) {
       output.write(`${text.trim()}\n\nNo encontre imagenes en la respuesta. Prueba --images-mode o pide "genera una imagen de ...".\n`);
       process.exitCode = 4;
       return;
     }
-    const dir = path.resolve(opts.out || 'chatgpt-images');
+    const namePath = opts.name ? path.resolve(opts.name) : null;
+    const dir = path.resolve(opts.out || (namePath ? path.dirname(namePath) : 'chatgpt-images'));
     const files = [];
     for (let i = 0; i < images.length; i++) files.push(await saveImage(page, images[i], dir, i + 1));
+    if (namePath) {
+      await fsp.mkdir(path.dirname(namePath), { recursive: true });
+      await fsp.rename(files[0], namePath);
+      files[0] = namePath;
+    }
     if (opts.json) output.write(`${JSON.stringify({ engine, conversation: page.url(), text, files }, null, 2)}\n`);
     else output.write(`${files.join('\n')}\n`);
+  } finally {
+    await close();
+  }
+}
+
+async function waitForNewAssistant(page, beforeCount, timeout) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    if (await countAssistants(page) > beforeCount) return true;
+    await page.waitForTimeout(500);
+  }
+  return false;
+}
+
+async function batch(engine, specPath, opts) {
+  if (!specPath) throw new Error('Falta el spec.json');
+  const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
+  const outRoot = path.resolve(opts['out-root'] || spec.outRoot || '.');
+  const itemTimeout = Number(opts.timeout || 0) * 1000 || CFG.timeout;
+  const imageWait = Number(opts['image-wait'] || 0) * 1000 || 120000;
+  const { page, close } = await connect(engine);
+  const results = [];
+  try {
+    await gotoChat(page, opts.conversation || CFG.base);
+    if (!(await isLoggedIn(page))) throw new Error('ChatGPT no esta logueado. Corre `chatgpt login` (o `chatgpt login --manual`).');
+    if (spec.style) {
+      const before = await countAssistants(page);
+      await sendPrompt(page, spec.style);
+      await waitForReply(page, before, itemTimeout);
+      output.write('style: ok\n');
+    }
+    for (const item of spec.items || []) {
+      const before = await countAssistants(page);
+      await sendPrompt(page, item.prompt);
+      await waitForNewAssistant(page, before, 60000);
+      let images = await waitForImages(page, imageWait);
+      if (!images.length) {
+        const retryBefore = await countAssistants(page);
+        await sendPrompt(page, 'Generate this image now, following the style guide above.');
+        await waitForNewAssistant(page, retryBefore, 60000);
+        images = await waitForImages(page, imageWait);
+      }
+      const target = path.resolve(outRoot, item.name || `image-${results.length + 1}.png`);
+      if (images.length) {
+        const file = await saveImage(page, images[0], path.dirname(target), 1);
+        await fsp.mkdir(path.dirname(target), { recursive: true });
+        await fsp.rename(file, target);
+        results.push({ name: item.name, file: target, ok: true });
+        output.write(`ok: ${target}\n`);
+      } else {
+        results.push({ name: item.name, ok: false, text });
+        output.write(`no image: ${item.name}\n`);
+        process.exitCode = 4;
+      }
+    }
+    if (opts.json) output.write(`${JSON.stringify({ conversation: page.url(), results }, null, 2)}\n`);
+    writeState({ conversationUrl: page.url() });
   } finally {
     await close();
   }
@@ -478,6 +586,8 @@ async function main() {
     await ask(engine, prompt, args);
   } else if (cmd === 'image') {
     await image(engine, prompt, args);
+  } else if (cmd === 'batch') {
+    await batch(engine, args._[1], args);
   } else if (cmd === 'new') {
     const { page, close } = await connect(engine);
     try { await gotoChat(page, CFG.base); writeState({ conversationUrl: page.url() }); output.write(`${page.url()}\n`); }
@@ -505,7 +615,8 @@ async function main() {
   chatgpt status                 servidor, sesion, cookies
   chatgpt login [--email X] [--manual]  login (email+codigo, o manual en Chrome)
   chatgpt ask "..." [--new]     conversa; --json para salida estructurada
-  chatgpt image "..." [--out DIR] [--images-mode]
+  chatgpt image "..." [--out DIR] [--name FILE] [--raw]
+  chatgpt batch spec.json [--out-root DIR] [--conversation URL] [--json]
   chatgpt new                    abre un chat nuevo
   chatgpt shot [file.png]        captura la pagina
   chatgpt eval "JS"              evalua JavaScript
