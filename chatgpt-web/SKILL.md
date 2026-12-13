@@ -35,6 +35,9 @@ entrar a tu cuenta.
 
 ## Uso
 
+Ejecuta desde la carpeta de esta skill (`~/Desktop/private/skills/chatgpt-web`) o usa la ruta completa
+al script, p. ej. `node ~/Desktop/private/skills/chatgpt-web/scripts/chatgpt.mjs status`.
+
 ```bash
 node scripts/chatgpt.mjs ask "explica X"          # continúa la última conversación
 node scripts/chatgpt.mjs ask --new "hola"        # empieza un chat nuevo
