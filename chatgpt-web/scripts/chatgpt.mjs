@@ -10,7 +10,7 @@ import { stdin as input, stdout as output } from 'node:process';
 
 const HOME = os.homedir();
 const CFG = {
-  engine: process.env.CHATGPT_ENGINE || 'obscura',
+  engine: process.env.CHATGPT_ENGINE || 'chrome',
   port: Number(process.env.OBSCURA_PORT || 9222),
   host: process.env.OBSCURA_HOST || '127.0.0.1',
   obscuraBin: process.env.OBSCURA_BIN || path.join(HOME, '.local/bin/obscura'),
@@ -19,6 +19,8 @@ const CFG = {
   base: process.env.CHATGPT_BASE || 'https://chatgpt.com',
   timeout: Number(process.env.CHATGPT_TIMEOUT || 180000),
 };
+
+let PLAIN = process.env.CHATGPT_PLAIN === '1';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const statePath = () => path.join(CFG.storageDir, 'state.json');
@@ -138,7 +140,7 @@ async function connect(engine) {
       channel: 'chrome',
       headless: false,
       viewport: { width: 1440, height: 900 },
-      args: ['--disable-blink-features=AutomationControlled'],
+      args: PLAIN ? [] : ['--disable-blink-features=AutomationControlled'],
     });
     let page = context.pages()[0];
     if (!page) page = await context.newPage();
@@ -311,6 +313,20 @@ async function login(engine, opts) {
     await page.goto(`${CFG.base}/auth/login`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(2000);
     if (await isLoggedIn(page)) { output.write('Ya estas dentro.\n'); await close(); return; }
+    if (opts.manual) {
+      output.write('Inicia sesion en la ventana del navegador. Esperando hasta 5 minutos...\n');
+      const until = Date.now() + 300000;
+      let ok = false;
+      while (Date.now() < until) {
+        await page.waitForTimeout(3000).catch(() => {});
+        if (page.isClosed()) break;
+        if (page.url().startsWith(CFG.base) && (await isLoggedIn(page))) { ok = true; break; }
+      }
+      await close();
+      output.write(ok ? 'Listo.\n' : 'No pude confirmar el login.\n');
+      process.exitCode = ok ? 0 : 3;
+      return;
+    }
     const email = opts.email || await askLine('Correo de ChatGPT: ');
     if (!email) throw new Error('Falta el correo');
     const field = page.locator('input[name="username"], input[type="email"]').first();
@@ -437,6 +453,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0] || 'help';
   const engine = String(args.engine || CFG.engine);
+  if (args.plain) PLAIN = true;
   const prompt = args._.slice(1).join(' ').trim();
 
   if (cmd === 'up') {
@@ -456,7 +473,7 @@ async function main() {
   } else if (cmd === 'status') {
     await status(engine);
   } else if (cmd === 'login') {
-    await login(engine, { email: args.email, password: args.password });
+    await login(engine, { email: args.email, password: args.password, manual: args.manual });
   } else if (cmd === 'ask') {
     await ask(engine, prompt, args);
   } else if (cmd === 'image') {
@@ -481,19 +498,19 @@ async function main() {
       output.write(`${typeof result === 'string' ? result : JSON.stringify(result, null, 2)}\n`);
     } finally { await close(); }
   } else {
-    output.write(`chatgpt - ChatGPT web via Obscura/Chrome
+    output.write(`chatgpt - ChatGPT web CLI
 
   chatgpt up                     arranca el servidor Obscura
   chatgpt down                   lo detiene
   chatgpt status                 servidor, sesion, cookies
-  chatgpt login [--email X]      login interactivo (email + password/codigo)
+  chatgpt login [--email X] [--manual]  login (email+codigo, o manual en Chrome)
   chatgpt ask "..." [--new]     conversa; --json para salida estructurada
   chatgpt image "..." [--out DIR] [--images-mode]
   chatgpt new                    abre un chat nuevo
   chatgpt shot [file.png]        captura la pagina
   chatgpt eval "JS"              evalua JavaScript
 
-Flags: --engine obscura|chrome  --timeout SEGUNDOS
+Flags: --engine chrome|obscura  --plain  --timeout SEGUNDOS
 Env: CHATGPT_ENGINE, OBSCURA_PORT, OBSCURA_STORAGE_DIR, OBSCURA_BIN, CHATGPT_PROFILE
 `);
   }
